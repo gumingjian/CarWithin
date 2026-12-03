@@ -96,6 +96,101 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 0 = follow the head unit's screen, 1 = the fixed resolution.
     private let sizeModeControl = ChoiceMenu(items: [CWL("跟随车机"), CWL("固定尺寸")])
     private let iconSizeControl = ChoiceMenu(items: ReceiverConfiguration.iconSizes.map { "\($0.title)（\($0.widthMM) mm）" })
+    /// 五羊本田：车机尺寸（自动跟随 / 预设 / 自定义），回包与渲染共用这一个值。
+    private let wuyangSizeControl = ChoiceMenu(items: CfmotoProfile.wuyangSizeTitles)
+    private let wuyangSizeField = UITextField()
+
+    /// 解析 "480x624" 这类输入；不合法返回 nil。
+    private func parseFrameSize(_ text: String?) -> InstrumentFrameSize? {
+        guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let parts = raw.lowercased().replacingOccurrences(of: "×", with: "x").split(separator: "x")
+        guard parts.count == 2,
+              let w = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+              let h = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+              w >= 64, h >= 64, w % 2 == 0, h % 2 == 0 else { return nil }
+        return InstrumentFrameSize(width: w, height: h)
+    }
+
+    /// 探测仪表上报的媒体尺寸：发一次探针，等仪表回连 10921 并下发 configCapture(16)，
+    /// 只读取宽高后立即断开，不影响之后正常启动。结果同时作为回包与渲染尺寸（保持零缩放）。
+    /// 尺寸解析与正式协商共用 PxcConnection.captureConfiguration（偶数对齐），保证探测学到的 = 协商回包的。
+    private func probeDashboardSizeCore(onSuccess: @escaping (Int, Int) -> Void, onFailure: @escaping (Error) -> Void) {
+        guard let local = ReceiverConfiguration.localIPv4Addresses().first else {
+            onFailure(TailingError.protocolFailure(CWL("请先连接仪表 Wi-Fi。")))
+            return
+        }
+        // 未填写时按本机网段推断网关（车机通常是 .1），兼容 192.168.0.1 / 192.168.49.1 等。
+        let target = (cfmotoAddressField.text?.trimmingCharacters(in: .whitespaces).isEmpty == false)
+            ? cfmotoAddressField.text!.trimmingCharacters(in: .whitespaces)
+            : (PxcConnection.gateway(for: local) ?? "192.168.0.1")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var server: TailingSocket?
+            var client: TailingSocket?
+            defer { client?.close(); server?.close() }
+            do {
+                let listening = try TailingSocket.listening(localIP: local, port: 10921)
+                server = listening
+                // accept() 没有超时，仪表若不在等待状态会一直阻塞，
+                // defer 永远不执行 → 10921 被永久占用 → 之后启动全部失败（48 EADDRINUSE）。
+                // 这里 6 秒后强制关闭 listener 解除阻塞。
+                DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
+                    try? listening.close()
+                }
+                let probe = try TailingSocket.create()
+                defer { probe.close() }
+                try probe.connect(localIP: local, remoteIP: target, port: 10930, timeout: 3)
+                let body = try TailingProtocol.json(["phoneType": "iOS",
+                    "packageName": Bundle.main.bundleIdentifier ?? "CarWithin"])
+                try probe.write(TailingProtocol.control(0x70000010, payload: body))
+                _ = try TailingProtocol.readControl { count in
+                    try probe.readExactly(count, waitForFirstByte: true)
+                }
+                let incoming = try listening.accept(remoteIP: target)
+                client = incoming
+                let request = try TailingProtocol.readAuxiliary { count in
+                    try incoming.readExactly(count, waitForFirstByte: true)
+                }
+                guard request.command == 16 else {
+                    throw TailingError.protocolFailure("仪表未上报媒体配置（收到 0x\(String(request.command, radix: 16))）")
+                }
+                let capture = try PxcConnection.captureConfiguration(request.payload)
+                let width = capture.size.width, height = capture.size.height
+                guard width >= 64, height >= 64 else {
+                    throw TailingError.protocolFailure("仪表上报的尺寸无效：\(width)×\(height)")
+                }
+                DispatchQueue.main.async { onSuccess(width, height) }
+            } catch {
+                DispatchQueue.main.async { onFailure(error) }
+            }
+        }
+    }
+
+    private func probeDashboardSize() {
+        guard !running else { alert(CWL("请先停止接收"), CWL("停止后再探测，避免占用 10921 端口。")); return }
+        let localIP = ReceiverConfiguration.localIPv4Addresses().first ?? ""
+        let target = (cfmotoAddressField.text?.trimmingCharacters(in: .whitespaces).isEmpty == false)
+            ? cfmotoAddressField.text!.trimmingCharacters(in: .whitespaces)
+            : (PxcConnection.gateway(for: localIP) ?? "192.168.0.1")
+        alert(CWL("正在探测"), CWL("向 {1}:10930 发送探测请求（本机 {2}），请在仪表上保持投屏页面…", [target, localIP]))
+        probeDashboardSizeCore(onSuccess: { [weak self] width, height in
+            guard let self else { return }
+            // 探测到的尺寸直接记为"学到的尺寸"，并把模式切回自动：
+            // 启动时回包跟随仪表、渲染用这个值，两边一致。
+            CfmotoOutput.recordLearnedSize(PxcConnection.MediaSize(width: width, height: height, fps: 30))
+            self.wuyangSizeControl.selectedSegmentIndex = 0
+            self.wuyangSizeField.text = ""
+            self.saveDisplaySettings()
+            self.reloadVisibleSettings()
+            self.alert(CWL("探测成功"),
+                       CWL("仪表上报 {1}×{2}。\n请在仪表上重进投屏页，再点启动。",
+                            [String(width), String(height)]))
+        }, onFailure: { [weak self] error in
+            self?.alert(CWL("探测失败"), CWL("{1}\n\n请依次确认：\n1. iPhone 已连上仪表 Wi-Fi（车机网段，常见 192.168.0.x 或 192.168.49.x）\n2. 仪表上已打开投屏页面（官方 App 点「投屏」让它进入等待）\n3. 仪表 IP 填写正确（通常 192.168.0.1）", [error.localizedDescription]))
+        })
+    }
+
+    /// 自动模式且从未学到尺寸时，启动前先自动探测一次（首连免重启，学到后直接用正确尺寸启动）。
+
     private let autoRestartSwitch = UISwitch()
     private let performanceControl = ChoiceMenu(items: BrowserPerformance.allCases.map(\.title))
     private let showTouchesSwitch = UISwitch()
@@ -224,6 +319,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         switch outputMode {
         case .cfmoto5: return .fiveInch
         case .cfmoto62: return .sixInch
+        case .honda:
+            let manual = parseFrameSize(wuyangSizeField.text)
+            let options = CfmotoProfile.wuyangSizeOptions
+            let index = min(options.count - 1, max(0, wuyangSizeControl.selectedSegmentIndex))
+            if let chosen = manual ?? options[index] {
+                // 预设/自定义只决定 CarPlay 渲染尺寸，回包永远跟随仪表上报。
+                // 之前把 chosen 当作 sizeCap 上限，会逐维截断回包（例如仪表要 480×638、
+                // 用户填 816×480 → 回 480×480），导致画面变形甚至仪表不接受。
+                return CfmotoProfile.honda(cap: nil, render: chosen)
+            }
+            // 自动：回包跟随仪表上报；渲染用上次学到的尺寸，没有则按 480×624。
+            let render = CfmotoOutput.learnedSize() ?? InstrumentFrameSize(width: 480, height: 624)
+            return CfmotoProfile.honda(cap: nil, render: render)
         default: return nil
         }
     }
@@ -317,15 +425,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private lazy var pictureInPicture = CarPlayPictureInPicture(surface: videoSurface)
     private let keepAlive = BackgroundKeepAlive()
     private let keepAliveSwitch = UISwitch()
+    /// 详细日志：打开后协议层记录触摸、命令与 payload，便于用户自己导出反馈。
+    private let verboseLogSwitch = UISwitch()
+    /// 首次连接前的自动探测进行中（防重入）。
+    private var probingBeforeStart = false
+    /// 本次启动已经尝试过自动探测（无论成败），避免探测失败后立即重试造成递归。
+    private var probeSkipped = false
     private let headUnitOutput = ChoiceMenu(items: HeadUnitOutput.menuOrder.map(\.title), wrapsTitle: true)
     private enum HeadUnitOutput: Int {
         // Persisted in headUnitOutputV2. Append new modes after existing values.
+        // 本田（honda）追加在末尾：枚举 raw value 会持久化到 headUnitOutputV2，不能插队改号。
         case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument, zxmoto25, zxmoto26, ns150la, sundiroNS125LA, ns150gx25, zongshenRT150E, zeehoAE5i
         case kove650, qjSaisai450, qjSaisai600RS, cfmoto500SR, vogeSR150C, kove800XEasyConn, kove800XTravel24, kove450R, kove450RR, kove450RRHighPerf
         case kove450RRManIsland2 = 45
+        // 46 留给本田通用档，避免与主线已有 raw value（28=zxmoto25）冲突。
+        case honda = 46
         case shouqu5 = 47, shouqu62 = 48
         // Display order is independent of the persisted raw values above.
-        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .shouqu5, .shouqu62, .ns150la, .sundiroNS125LA, .ns150gx25, .zongshenRT150E, .zxmoto25, .zxmoto26, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .moriniXCape1200, .kove450Rally, .kove800X, .kove650, .qjSaisai450, .qjSaisai600RS, .cfmoto500SR, .vogeSR150C, .kove800XEasyConn, .kove800XTravel24, .kove450R, .kove450RR, .kove450RRHighPerf, .kove450RRManIsland2]
+        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .honda, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .shouqu5, .shouqu62, .ns150la, .sundiroNS125LA, .ns150gx25, .zongshenRT150E, .zxmoto25, .zxmoto26, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .moriniXCape1200, .kove450Rally, .kove800X, .kove650, .qjSaisai450, .qjSaisai600RS, .cfmoto500SR, .vogeSR150C, .kove800XEasyConn, .kove800XTravel24, .kove450R, .kove450RR, .kove450RRHighPerf, .kove450RRManIsland2]
         var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
         var isZXMoto: Bool { self == .zxmoto25 || self == .zxmoto26 }
         var zxmotoPresetAddress: String? {
@@ -354,6 +471,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             case .zeehoAE2: return CWL("极核 AE2 Pro 5 寸")
             case .cfmoto5: return CWL("春风 5 寸")
             case .cfmoto62: return CWL("春风 6.2 寸")
+            case .honda: return CWL("五羊新大洲本田")
             default: return motorcycleProfile?.menuTitle ?? ""
             }
         }
@@ -411,7 +529,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             default: return nil
             }
         }
-        var cfmoto: Bool { self == .cfmoto5 || self == .cfmoto62 }
+        var cfmoto: Bool { self == .cfmoto5 || self == .cfmoto62 || self == .honda }
         var usesInstrumentWiFi: Bool { motorcycleProfile != nil || cfmoto || self == .tailing || isZXMoto || zeehoProfile != nil || ninebotMode != nil }
     }
     private var airPlayStreamID: UUID?
@@ -443,7 +561,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     private var outputMode: HeadUnitOutput {
         let index = headUnitOutput.selectedSegmentIndex
-        return HeadUnitOutput.menuOrder.indices.contains(index) ? HeadUnitOutput.menuOrder[index] : .browser
+        return HeadUnitOutput.menuOrder.indices.contains(index) ? HeadUnitOutput.menuOrder[index] : .honda
     }
     /// 仪表自己出画面时，本机预览只是额外负担：离开 App 后暂停解码，也不再开画中画。
     private var pausesLocalPreviewWhenInactive: Bool { outputMode == .zeehoSEPlus || outputMode == .zeehoAE4i || outputMode == .zeehoAE5i }
@@ -481,9 +599,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var updateTimer: Timer?
     private weak var updateSheet: UIViewController?
     private var updateSheetAutomatic = false
-    private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
+    private static let projectURL = URL(string: "https://github.com/gcjer/CarWithin-wuyang")!
     private static let releasesURL = projectURL.appendingPathComponent("releases")
-    private static let authorURL = URL(string: "https://v.douyin.com/x64M2NbYj0A/")!
+    private static let authorURL = URL(string: "https://www.douyin.com/search/%E8%B4%9D%E8%B4%9D%E5%8D%97%E7%93%9C%E7%8B%97")!
+
+    @objc private func openAuthorGitHub() {
+        UIApplication.shared.open(Self.projectURL)
+    }
     private var lines: [String] = []
     private var launchedTransportTest = false
 
@@ -611,6 +733,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 18, leading: 24, bottom: 18, trailing: 24)
         heroStack.addArrangedSubview(startButton)
 
+        // 首页作者信息（二次开发署名，保留原项目在「关于」页）
+        let creditLabel = UILabel()
+        creditLabel.text = "基于 CarWithin 二次开发 · gcjer ｜ 抖音：贝贝南瓜狗"
+        creditLabel.font = .preferredFont(forTextStyle: .caption2)
+        creditLabel.textColor = .tertiaryLabel
+        creditLabel.textAlignment = .center
+        creditLabel.numberOfLines = 0
+        creditLabel.adjustsFontForContentSizeCategory = true
+        creditLabel.isUserInteractionEnabled = true
+        creditLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(openAuthorGitHub)))
+        heroStack.addArrangedSubview(creditLabel)
+
         let browserIcon = UIImageView(image: UIImage(systemName: "globe"))
         browserIcon.tintColor = .systemGreen; browserIcon.contentMode = .scaleAspectFit
         browserIcon.widthAnchor.constraint(equalToConstant: 22).isActive = true
@@ -684,8 +818,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         zeehoCard.addArrangedSubview(zeehoSettings)
         stack.addArrangedSubview(zeehoCard)
 
-        configureConnectionCard(cfmotoCard, title: "春风仪表连接", symbol: "scooter", color: .systemBlue,
-            instructions: "让 iPhone 加入春风仪表 Wi-Fi，打开仪表投屏后启动 CarPlay。春风使用独立 PXC 会话（TCP 10920/10921/10922 + 10930 通知），由仪表回连后再逐帧拉画面。", status: cfmotoCardStatus)
+        configureConnectionCard(cfmotoCard, title: CWL("仪表连接"), symbol: "scooter", color: .systemBlue,
+            instructions: CWL("让 iPhone 加入仪表 Wi-Fi，在仪表上打开投屏页面后启动 CarPlay。春风、极核、五羊本田 / 新大洲本田共用同一套 PXC 协议（TCP 10920/10921/10922 + 10930 探测），由仪表回连后再逐帧拉取画面。"), status: cfmotoCardStatus)
         let cfmotoSettings = UIButton(type: .system)
         cfmotoSettings.configuration = .tinted()
         cfmotoSettings.configuration?.title = CWL("连接设置")
@@ -879,6 +1013,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running, self.outputMode.cfmoto else { return }
             self.updateCfmotoStatus(message)
         }
+        receiver.onCfmotoSizeUpdate = { [weak self] dashW, dashH, renderW, renderH in
+            guard let self, self.running, self.outputMode == .honda else { return }
+            DispatchQueue.main.async {
+                // CarPlay 的渲染尺寸在请求启动那一刻就固定了，会话中途无法更改。
+                // 学习值已写入，提示用户断开重连即可零缩放。
+                guard self.presentedViewController == nil else { return }
+                self.alert(CWL("仪表尺寸已更新"),
+                           CWL("仪表上报 {1}×{2}，本次渲染是 {3}×{4}，画面会缩放。\n\n断开重连一次后即可完全匹配（零缩放）。",
+                               ["\(dashW)", "\(dashH)", "\(renderW)", "\(renderH)"]))
+            }
+        }
         receiver.onNinebotState = { [weak self] message in
             guard let self, self.running, self.outputMode.ninebotMode != nil else { return }
             self.updateNinebotStatus(message)
@@ -1054,6 +1199,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         defaults.set(["auto", "h264", "h265"][max(0, codecControl.selectedSegmentIndex)], forKey: "videoCodec")
         defaults.set(sizeModeControl.selectedSegmentIndex, forKey: "displaySizeMode")
         defaults.set(ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM, forKey: "widthPhysicalMM")
+        defaults.set(wuyangSizeControl.selectedSegmentIndex, forKey: "wuyangSizeIndex")
+        defaults.set(wuyangSizeField.text ?? "", forKey: "wuyangSizeCustom")
         defaults.set(selectedPerformance.rawValue, forKey: "browserPerformance")
         defaults.set(autoRestartSwitch.isOn, forKey: "autoRestart")
         defaults.set(showTouchesSwitch.isOn, forKey: "showTouches")
@@ -1178,6 +1325,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         videoHeight.priority = .defaultLow
         videoHeight.isActive = true
     }
+    @objc private func verboseLogChanged() {
+        UserDefaults.standard.set(verboseLogSwitch.isOn, forKey: DiagnosticLog.defaultsKey)
+        log(verboseLogSwitch.isOn ? CWL("详细日志已开启") : CWL("详细日志已关闭"))
+    }
+
     @objc private func keepAliveChanged() {
         UserDefaults.standard.set(keepAliveSwitch.isOn, forKey: "backgroundKeepAlive")
         if !keepAliveSwitch.isOn { keepAlive.stop() }
@@ -1761,6 +1913,30 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
+        // 首次连接（还没有学习值）先探测一次仪表尺寸，避免用默认 480×624 渲染导致全程缩放。
+        // 探测最多 6 秒就强制释放 10921（probeDashboardSizeCore 里做了超时），
+        // 失败则回退到默认尺寸直接启动，不会卡死。
+        if outputMode == .honda, !probingBeforeStart, !probeSkipped,
+           CfmotoOutput.learnedSize() == nil,
+           wuyangSizeControl.selectedSegmentIndex == 0,
+           parseFrameSize(wuyangSizeField.text) == nil {
+            probingBeforeStart = true
+            probeSkipped = true
+            statusLabel.text = CWL("首次连接，正在探测仪表尺寸…")
+            probeDashboardSizeCore(onSuccess: { [weak self] width, height in
+                guard let self else { return }
+                self.probingBeforeStart = false
+                CfmotoOutput.recordLearnedSize(PxcConnection.MediaSize(width: width, height: height, fps: 30))
+                self.reloadVisibleSettings()
+                self.toggleReceiver()
+            }, onFailure: { [weak self] error in
+                guard let self else { return }
+                self.probingBeforeStart = false
+                self.log(CWL("首次探测未成功（{1}），改用默认尺寸启动", [error.localizedDescription]))
+                self.toggleReceiver()
+            })
+            return
+        }
         if !restartingAutomatically { networkRestartCount = 0 }
         clearStartupHint()
         updateCheckTask?.cancel()
@@ -1966,6 +2142,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func refreshNetworkAddresses() {
         refreshBrowserAddressLabels()
+        // 仪表 IP 留空时按本机网段推断网关，这里把结果直接显示在输入框占位符上，
+        // 让用户看到 App 实际会连哪个地址（换车换网段也能一眼确认）。
+        if let local = ReceiverConfiguration.localIPv4Addresses().first,
+           let gateway = PxcConnection.gateway(for: local) {
+            cfmotoAddressField.placeholder = CWL("自动：{1}（本机 {2}）", [gateway, local])
+        } else {
+            cfmotoAddressField.placeholder = CWL("留空自动取网关")
+        }
     }
 
     private func waitForLocalNetwork(waitingForVehicle: Bool) {
@@ -2029,6 +2213,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func stop(keepVehicleNavigation: Bool = false) {
         if !keepVehicleNavigation { stopVehicleProjection() }
+        // 用户主动停止后，允许下次启动重新尝试自动探测。
+        probeSkipped = false
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartSuppressed = instrumentAutoStartEndpoint()?.key
         if !keepVehicleNavigation {
@@ -2397,7 +2583,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
     private func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        lines.append("\(timestamp)  \(message)")
+        // 详细模式下屏幕保留更多，导出的诊断文件本身记录全部内容。
+        let cap = DiagnosticLog.verbose ? 1000 : 200
+        if lines.count > cap { lines.removeFirst(lines.count - cap) }
         if logView.window != nil {
             logView.text = lines.joined(separator: "\n")
             if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
@@ -2418,8 +2607,8 @@ extension ReceiverViewController {
             (CWL("台铃"), [.tailing]),
             (CWL("极核"), [.zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i]),
             (CWL("春风"), [.cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .cfmoto500SR]),
+            (CWL("本田"), [.honda, .ns150la, .sundiroNS125LA, .ns150gx25]),
             (CWL("首驱"), [.shouqu, .shouqu5, .shouqu62]),
-            (CWL("本田"), [.ns150la, .sundiroNS125LA, .ns150gx25]),
             (CWL("赛科龙"), [.zongshenRT150E]),
             (CWL("张雪"), [.zxmoto25, .zxmoto26]),
             (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X, .vogeSR150C]),
@@ -2453,13 +2642,18 @@ extension ReceiverViewController {
         frameRateControl.selectedSegmentIndex = [0: 0, 30: 1, 60: 2][defaults.object(forKey: "displayMaxFPS") as? Int ?? 60] ?? 2
         codecControl.selectedSegmentIndex = ["auto": 0, "h264": 1, "h265": 2][defaults.string(forKey: "videoCodec") ?? "h264"] ?? 1
         let savedWidth = defaults.object(forKey: "widthPhysicalMM") as? Int ?? CarPlayInfo.defaultWidthPhysicalMM
-        iconSizeControl.selectedSegmentIndex = ReceiverConfiguration.iconSizes.firstIndex { $0.widthMM == savedWidth } ?? 1
+        iconSizeControl.selectedSegmentIndex = ReceiverConfiguration.iconSizes.firstIndex { $0.widthMM == savedWidth }
+            ?? ReceiverConfiguration.iconSizes.firstIndex { $0.widthMM == 125 } ?? 0
+        wuyangSizeControl.selectedSegmentIndex = min(CfmotoProfile.wuyangSizeOptions.count - 1,
+            max(0, defaults.object(forKey: "wuyangSizeIndex") as? Int ?? 0))
+        wuyangSizeField.text = defaults.string(forKey: "wuyangSizeCustom") ?? ""
         performanceControl.selectedSegmentIndex = BrowserPerformance.allCases.firstIndex(of:
             BrowserPerformance(rawValue: defaults.string(forKey: "browserPerformance") ?? "") ?? .auto) ?? 0
         autoRestartSwitch.isOn = defaults.object(forKey: "autoRestart") as? Bool ?? false
         showTouchesSwitch.isOn = defaults.bool(forKey: "showTouches")
         carButtonSwitch.isOn = defaults.object(forKey: "carButton") as? Bool ?? true
         let displayControls: [UIControl] = [resolutionControl, aspectRatioControl, sizeModeControl, frameRateControl, codecControl, iconSizeControl,
+                                            wuyangSizeControl, wuyangSizeField,
                                             performanceControl, autoRestartSwitch, showTouchesSwitch, carButtonSwitch]
         displayControls.forEach { $0.addTarget(self, action: #selector(displaySettingChanged), for: .valueChanged) }
         appearanceControl.selectedSegmentIndex = defaults.integer(forKey: "carPlayAppearance")
@@ -2480,10 +2674,12 @@ extension ReceiverViewController {
         pictureInPictureTiming.selectedSegmentIndex = defaults.object(forKey: "pictureInPictureTiming") as? Int ?? (legacyPiPEnabled ? 1 : 0)
         pictureInPictureTiming.addTarget(self, action: #selector(pictureInPictureTimingChanged), for: .valueChanged)
         keepAliveSwitch.isOn = defaults.object(forKey: "backgroundKeepAlive") as? Bool ?? true
+        verboseLogSwitch.isOn = defaults.bool(forKey: DiagnosticLog.defaultsKey)
+        verboseLogSwitch.addTarget(self, action: #selector(verboseLogChanged), for: .valueChanged)
         keepAliveSwitch.addTarget(self, action: #selector(keepAliveChanged), for: .valueChanged)
         let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
-        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
+        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .honda
         let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
         let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
         // Retired output IDs stay reserved so existing preferences cannot select a different vehicle.
@@ -2521,7 +2717,7 @@ extension ReceiverViewController {
         motorcycleAddressField.keyboardType = .decimalPad
         motorcycleAddressField.addTarget(self, action: #selector(saveMotorcycleAddress), for: .editingDidEnd)
         loadMotorcycleAddress()
-        cfmotoAddressField.text = defaults.string(forKey: "cfmotoAddress") ?? "192.168.0.1"
+        cfmotoAddressField.text = defaults.string(forKey: "cfmotoAddress") ?? ""
         cfmotoAddressField.keyboardType = .decimalPad
         cfmotoAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
         ninebotAddressField.text = defaults.string(forKey: "ninebotAddress") ?? "192.168.1.1"
@@ -2879,8 +3075,16 @@ extension ReceiverViewController {
 
     private func aboutLinks() -> [SettingsRow] {
         [
-            .externalLink(CWL("GitHub 项目"), icon: ("chevron.left.forwardslash.chevron.right", .systemIndigo)) {
+            .externalLink(CWL("我的 GitHub"), icon: ("chevron.left.forwardslash.chevron.right", .systemIndigo)) {
                 UIApplication.shared.open(Self.projectURL)
+            },
+            .externalLink(CWL("抖音：贝贝南瓜狗"), icon: ("play.rectangle.fill", .systemPink)) {
+                UIApplication.shared.open(Self.authorURL)
+            },
+            .externalLink(CWL("原作者 GitHub"), icon: ("person.crop.circle", .systemGray)) {
+                if let url = URL(string: "https://github.com/xmz28/CarWithin") {
+                    UIApplication.shared.open(url)
+                }
             },
             .action(CWL("检查更新"), icon: ("arrow.clockwise.circle.fill", .systemBlue), detail: { [unowned self] in
                 self.checkingForUpdates ? CWL("检查中…") : nil
@@ -3089,7 +3293,51 @@ extension ReceiverViewController {
                     SettingsSection(CWL("图标"), [.control(CWL("CarPlay 图标大小"), icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])]
             }
             if let cfmoto = cfmotoProfile {
-                let name = outputMode == .cfmoto5 ? CWL("春风 5 寸") : CWL("春风 6.2 寸")
+                let name = outputMode.title
+                if outputMode == .honda {
+                    let learnedText: String = {
+                        guard let learned = CfmotoOutput.learnedSize() else { return CWL("尚无记录") }
+                        return "\(learned.width)×\(learned.height)"
+                    }()
+                    let capText = cfmoto.sizeCap.map { "\($0.width)×\($0.height)" } ?? CWL("自动（跟随车机）")
+                    // 每台车机一条学习记录（按 HUID 分开存），方便多车用户确认/清理。
+                    let autoAddressText: String = {
+                        guard let local = ReceiverConfiguration.localIPv4Addresses().first,
+                              let gateway = PxcConnection.gateway(for: local) else { return CWL("未连接 Wi-Fi") }
+                        return CWL("{1}（本机 {2}）", [gateway, local])
+                    }()
+                    var probeRows: [SettingsRow] = [
+                        .info(CWL("仪表地址"), autoAddressText),
+                        .action(CWL("探测仪表尺寸"), icon: ("antenna.radiowaves.left.and.right", .systemBlue),
+                                detail: { CWL("读回仪表上报的分辨率；探测后需在仪表上重进投屏页再启动。") }) { [weak self] in
+                            self?.probeDashboardSize()
+                        },
+                        .info(CWL("上次学到"), learnedText)
+                    ]
+                    for record in CfmotoOutput.learnedDashboards() {
+                        let label = record.name.isEmpty || record.name == "-" ? String(record.huid.prefix(8)) : record.name
+                        probeRows.append(.info(label, "\(record.width)×\(record.height)"))
+                    }
+                    if !CfmotoOutput.learnedDashboards().isEmpty {
+                        probeRows.append(.action(CWL("清除学习记录"), icon: ("trash", .systemRed)) { [weak self] in
+                            CfmotoOutput.clearLearnedSizes()
+                            self?.reloadVisibleSettings()
+                        })
+                    }
+                    return [
+                        SettingsSection(name, [
+                            .info(CWL("当前"), "CarPlay \(cfmoto.width)×\(cfmoto.height) · 回包 \(capText) · \(cfmoto.fps) FPS")
+                        ]),
+                        SettingsSection(CWL("车机尺寸"), [
+                            .control(CWL("模式"), icon: ("rectangle.expand.vertical", .systemTeal), wuyangSizeControl),
+                            .field(CWL("或自定义"), wuyangSizeField, placeholder: "留空则用上面的模式"),
+                        ]),
+                        SettingsSection(footer: CWL("图标越小，仪表上能同时显示的内容越多。"), [
+                            .control(CWL("CarPlay 图标大小"), icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)
+                        ]),
+                        SettingsSection(CWL("探测"), probeRows)
+                    ]
+                }
                 return [
                     SettingsSection(name, [.info(CWL("仪表画面"), "\(cfmoto.width)×\(cfmoto.height) · H.264 · PXC(TCP) · \(cfmoto.fps) FPS")]),
                     viewAreaSection(),
@@ -3557,9 +3805,9 @@ extension ReceiverViewController {
                     return [SettingsSection(name, footer: CWL("先打开仪表互联页面，让 iPhone 加入仪表 Wi-Fi，再启动 CarPlay。"), rows)]
                 }
                 return [SettingsSection(name, footer: CWL("先在 CarWithin 点“启动本机 CarPlay”。若仪表没出画，保持 CarWithin 运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
-            case .cfmoto5, .cfmoto62:
+            case .cfmoto5, .cfmoto62, .honda:
                 return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入春风仪表 Wi-Fi 并开启仪表投屏，TCP 10920/10921/10922，探测 10930。留空 IP 时尝试同网段 .1，失败请填写实际仪表 IP。", [
-                    .field(CWL("仪表 IP 地址"), cfmotoAddressField, placeholder: "留空尝试 .1"),
+                    .field(CWL("仪表 IP 地址"), cfmotoAddressField, placeholder: CWL("留空自动取网关，如 192.168.49.1")),
                     .note(cfmotoStatus)
                 ] + instrumentQRRows())]
             case .ninebot, .ninebotSeven, .ninebot43:
@@ -3628,7 +3876,7 @@ extension ReceiverViewController {
     private func prepareExternalOutput(configuration: ReceiverConfiguration) {
         if configuration.zeehoAddress != nil { updateZeehoStatus(CWL("正在连接极核仪表…")) }
         if configuration.motorcycleProfile != nil { updateMotorcycleStatus(CWL("正在连接摩托车仪表…")) }
-        if configuration.cfmotoProfile != nil { updateCfmotoStatus("正在推流到春风仪表…") }
+        if let profile = configuration.cfmotoProfile { updateCfmotoStatus(CWL("正在推流到 {1} 仪表…", [profile.label])) }
         if configuration.ninebotAddress != nil { updateNinebotStatus(CWL("正在连接九号仪表…")) }
         if configuration.tailingAddress != nil { updateTailingStatus(CWL("正在连接台铃仪表…")) }
         if configuration.zxmotoAddress != nil { updateZxMotoStatus(CWL("正在连接 ZxMoto 仪表…")) }
@@ -3909,7 +4157,10 @@ extension ReceiverViewController {
     fileprivate func logPage() -> SettingsPageController {
         let controller = page(CWL("日志")) { [unowned self] in
             [
-                SettingsSection(footer: CWL("最近 200 条，不含 Wi-Fi 密码和 MFi 私钥。"), [.view(logView)]),
+                SettingsSection(footer: CWL("不含 Wi-Fi 密码和 MFi 私钥。导出文件记录本次运行的全部内容；屏幕保留最近 200 条（详细日志下 1000 条）。"), [.view(logView)]),
+                SettingsSection(footer: CWL("默认关闭。需要反馈问题时打开，会额外记录触摸、协议命令和数据摘要；用完建议关闭。"), [
+                    .control(CWL("详细日志"), icon: ("doc.text.magnifyingglass", .systemPurple), verboseLogSwitch)
+                ]),
                 SettingsSection([.action(CWL("复制日志"), icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
                     self.copyLog(); self.alert(CWL("已复制"), CWL("日志已复制到剪贴板。"))
                 }, .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
@@ -3984,7 +4235,16 @@ extension ReceiverViewController {
         page(CWL("关于")) { [unowned self] in
             [
                 SettingsSection([.view(self.aboutIdentityCard())]),
-                SettingsSection(footer: "Copyright © 2026 xmz28", self.aboutLinks())
+                SettingsSection(CWL("本分支"), [
+                    .info(CWL("作者"), "gcjer ｜ 抖音：贝贝南瓜狗"),
+                    .info(CWL("适配"), CWL("本田系仪表（五羊 / 新大洲 / 其他 PXC 车机）")),
+                    .info(CWL("更新"), "github.com/gcjer/CarWithin-wuyang")
+                ]),
+                SettingsSection(CWL("原项目"), [
+                    .info(CWL("基于"), "xmz28/CarWithin v1.0.6"),
+                    .info(CWL("地址"), "github.com/xmz28/CarWithin")
+                ]),
+                SettingsSection(footer: "二次开发 © 2026 gcjer · 原项目 © 2026 xmz28", self.aboutLinks())
             ]
         }
     }
@@ -4010,7 +4270,7 @@ extension ReceiverViewController {
         name.adjustsFontForContentSizeCategory = true
         name.accessibilityTraits.insert(.header)
         let version = UILabel()
-        version.text = CWL("版本 {1}（{2}）", [String(describing: info["CFBundleShortVersionString"] as? String ?? "-"), String(describing: info["CFBundleVersion"] as? String ?? "-")])
+        version.text = CWL("版本 {1}（{2}）· 自适应", [String(describing: info["CFBundleShortVersionString"] as? String ?? "-"), String(describing: info["CFBundleVersion"] as? String ?? "-")])
         version.font = .preferredFont(forTextStyle: .subheadline)
         version.textColor = .secondaryLabel
         version.adjustsFontForContentSizeCategory = true

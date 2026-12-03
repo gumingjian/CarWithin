@@ -9,7 +9,7 @@ import Foundation
 /// 4. 10921 上仪表下发采集配置与开流请求，10920 上仪表用 114 逐帧"拉"裸 H.264。
 final class PxcConnection: @unchecked Sendable {
     enum Variant: Equatable {
-        case standard, ns150la, ns125la, ns150gx25, yilianTravel, qj600RS
+        case standard, honda, ns150la, ns125la, ns150gx25, yilianTravel, qj600RS
 
         var packageName: String? { self == .ns125la || usesWakeProbe ? "com.sundirohonda.app" : nil }
         var skipsEasyConnDiscovery: Bool { self == .ns150la || self == .ns150gx25 }
@@ -66,6 +66,12 @@ final class PxcConnection: @unchecked Sendable {
     private let variant: Variant
     private let phone: TailingPhoneInfo
     private let dashboard: String
+    private let sizeCap: InstrumentFrameSize?
+    private let onTouch: (([TouchPoint]) -> Void)?
+    private let onNightMode: ((Bool) -> Void)?
+    /// 手指按下/抬起时回调，用于请求关键帧（移动中不请求，避免带宽被大帧挤占）。
+    private let onTouchEdge: (() -> Void)?
+    private var lastTouchPoint: TouchPoint?
     private let identityProvider: () throws -> TailingIdentity
     private let log: (String) -> Void
 
@@ -75,6 +81,9 @@ final class PxcConnection: @unchecked Sendable {
     private var failure: Error?
     private var identity: TailingIdentity?
     private var huid: String?
+    /// 仪表自报身份（握手完成后可读），供五羊版按车机分别保存学习尺寸。
+    private(set) var dashboardHUID: String?
+    private(set) var dashboardHUName: String?
     private var video: TailingSocket?
     /// 10922 上收到 0x00020000 的那条连接（P2C 主动推送通道）。
     private var p2cChannel: TailingSocket?
@@ -86,23 +95,31 @@ final class PxcConnection: @unchecked Sendable {
     private var framesSent = 0
 
     init(localIP: String, targetIP: String, phone: TailingPhoneInfo, dashboard: String,
+         sizeCap: InstrumentFrameSize? = nil,
          identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
          discoversEasyConn: Bool = false,
          variant: Variant = .standard,
          packageOverride: String? = nil,
+         onTouch: (([TouchPoint]) -> Void)? = nil,
+         onNightMode: ((Bool) -> Void)? = nil,
+         onTouchEdge: (() -> Void)? = nil,
          log: @escaping (String) -> Void) {
         self.packageOverride = packageOverride
         self.discoversEasyConn = discoversEasyConn
         self.variant = variant
+        self.onTouch = onTouch
+        self.onNightMode = onNightMode
+        self.onTouchEdge = onTouchEdge
         self.localIP = localIP
         self.targetIP = targetIP
         self.phone = phone
         self.dashboard = dashboard
+        self.sizeCap = sizeCap
         self.identityProvider = identityProvider
         self.log = log
     }
 
-    /// 仪表在媒体配置里要求的实际编码尺寸（已按 16 对齐）。
+    /// 仪表在媒体配置里要求的实际编码尺寸（已按偶数对齐，并应用五羊版 sizeCap 上限）。
     var mediaSize: MediaSize {
         condition.lock(); defer { condition.unlock() }
         return negotiated
@@ -155,7 +172,7 @@ final class PxcConnection: @unchecked Sendable {
         let requestedExtension = body.count >= 30 ? body[body.startIndex + 29] : 0
         let extensionFlag: UInt8?
         switch variant {
-        case .standard, .qj600RS, .ns150gx25: extensionFlag = requestedExtension
+        case .standard, .honda, .qj600RS, .ns150gx25: extensionFlag = requestedExtension
         case .yilianTravel: extensionFlag = nil
         case .ns150la: extensionFlag = nil
         case .ns125la: extensionFlag = requestedExtension == 0 ? nil : requestedExtension
@@ -165,7 +182,7 @@ final class PxcConnection: @unchecked Sendable {
             : MediaSize(width: width & ~1, height: height % 2 == 0 ? height : height + 1, fps: fps)
         let replyEncoder: UInt32
         switch variant {
-        case .standard, .qj600RS, .ns150gx25: replyEncoder = encoder == 0 ? 2 : encoder
+        case .standard, .honda, .qj600RS, .ns150gx25: replyEncoder = encoder == 0 ? 2 : encoder
         case .ns150la, .ns125la: replyEncoder = 3
         case .yilianTravel: replyEncoder = 0
         }
@@ -204,7 +221,7 @@ final class PxcConnection: @unchecked Sendable {
         for (port, server) in listeners {
             DispatchQueue.global(qos: .userInitiated).async { [self] in accept(server, port: port) }
         }
-        log("\(dashboard) TCP 已监听 \(localIP):\(Port.control)/\(Port.media)/\(Port.video)，正在探测仪表")
+        log("\(dashboard) 本机 \(localIP)，已监听 \(Port.control)/\(Port.media)/\(Port.video)，正在探测仪表 \(targetIP):\(Port.probe)")
 
         let deadline: Date
         if variant.usesWakeProbe {
@@ -413,10 +430,32 @@ final class PxcConnection: @unchecked Sendable {
             log("\(dashboard) 收到 0x000104a0，已回复空确认 0x000104a1")
         case Command.queryTime where variant.usesWakeProbe:
             try reply(socket, request, payload: Self.timePayload())
+        case Command.clientInfoAck where variant == .honda,
+             0x10740 where variant == .honda:
+            // 五羊/新大洲本田仪表额外下发 0x10040 / 0x10740，缺 +1 空应答后约 11 秒断开 10920。
+            try reply(socket, request, payload: Data())
+            log(String(format: "\(dashboard) 控制 0x%08x → 已回 0x%08x", request.command, request.command &+ 1))
+        case Command.queryTime where variant == .honda:
+            // 本田仪表要当前时间与时区。
+            let time = Int64(Date().timeIntervalSince1970 * 1_000)
+            let payload = try TailingProtocol.json([
+                "time": time,
+                "currentTime": time + Int64(TimeZone.current.secondsFromGMT()) * 1_000,
+                "currentTimeZone": TimeZone.current.identifier
+            ])
+            try reply(socket, request, payload: payload)
+        case 0x10200:
+            // NWZ 等带触摸的本田车机上报日夜模式：{"night": true/false}
+            if let object = try? TailingProtocol.object(request.payload),
+               let night = object["night"] as? Bool {
+                log("\(dashboard) 仪表切换为\(night ? "夜间" : "白天")外观")
+                onNightMode?(night)
+            }
+            try reply(socket, request, payload: Data())
         default:
             log(String(format: "\(dashboard) 控制通道未命名命令 0x%08x（%d 字节）",
                        request.command, request.payload.count))
-            if (variant == .ns125la || variant == .ns150gx25 || variant == .qj600RS || variant == .yilianTravel), Self.needsGenericAck(request.command) {
+            if (variant == .honda || variant == .ns125la || variant == .ns150gx25 || variant == .qj600RS || variant == .yilianTravel), Self.needsGenericAck(request.command) {
                 try reply(socket, request, payload: Data())
                 log(String(format: "\(dashboard) → 已回 0x%08x", request.command &+ 1))
             }
@@ -494,6 +533,8 @@ final class PxcConnection: @unchecked Sendable {
         try reply(socket, request, payload: try TailingProtocol.json(replyObject))
         condition.lock()
         self.huid = huid
+        self.dashboardHUID = huid
+        self.dashboardHUName = name
         condition.broadcast()
         condition.unlock()
         let channel = object["channel"].map { "\($0)" } ?? "-"
@@ -578,12 +619,24 @@ final class PxcConnection: @unchecked Sendable {
             let size = capture.size
             let width = Int(body.uint16LE(0)), height = Int(body.uint16LE(2))
             let fps = size.fps, encoder = capture.encoder
-            let alignedWidth = size.width, alignedHeight = size.height
+            var alignedWidth = size.width, alignedHeight = size.height
+            if let cap = sizeCap {
+                // 五羊版尺寸上限（sizeCap）：协商尺寸不超过用户设定值。
+                // 对齐跟随偶数对齐语义（captureConfiguration 已保证偶数），不按 16 对齐。
+                alignedWidth = min(alignedWidth, cap.width & ~1)
+                alignedHeight = min(alignedHeight, cap.height & ~1)
+            }
+            let capped = MediaSize(width: alignedWidth, height: alignedHeight, fps: fps)
             condition.lock()
-            let changed = configured && (negotiated.width != size.width || negotiated.height != size.height)
+            let changed = configured && negotiated != capped
             condition.unlock()
             guard !changed else { throw TailingError.protocolFailure("仪表会话内媒体尺寸发生变化，请重新连接") }
-            try socket.write(TailingProtocol.auxiliary(Command.configCapture + 1, token: variant == .yilianTravel ? 0 : request.token, payload: capture.replyPayload))
+            var replyPayload = Data()
+            replyPayload.appendLE(encoder)
+            replyPayload.appendLE(UInt16(alignedWidth))
+            replyPayload.appendLE(UInt16(alignedHeight))
+            if !capture.yilian, let ext = capture.extensionFlag { replyPayload.append(ext) }
+            try socket.write(TailingProtocol.auxiliary(Command.configCapture + 1, token: variant == .yilianTravel ? 0 : request.token, payload: replyPayload))
             if variant == .ns125la {
                 condition.lock()
                 let target = p2cChannel
@@ -593,7 +646,7 @@ final class PxcConnection: @unchecked Sendable {
                 else { log("\(dashboard) P2C 通道尚未就绪，SWITCH_FRONT 待补发") }
             }
             condition.lock()
-            negotiated = MediaSize(width: alignedWidth, height: alignedHeight, fps: fps > 0 ? fps : 30)
+            negotiated = capped
             configured = true
             condition.broadcast()
             condition.unlock()
@@ -621,9 +674,52 @@ final class PxcConnection: @unchecked Sendable {
             pendingFrameRequests = variant.respondsToEveryPull ? pendingFrameRequests + 1 : 1
             condition.broadcast()
             condition.unlock()
+        case 32:
+            // 带触摸的本田车机（如 NWZ150）在媒体通道上报触摸：
+            // u16 action + u16 x + u16 y + u16 保留 + u32 时间戳 + 6B 填充
+            // 动作编码见下方 switch 的说明。
+            guard request.payload.count >= 6 else { break }
+            let action = Int(request.payload.uint16LE(0))
+            let rawX = Int(request.payload.uint16LE(2))
+            let rawY = Int(request.payload.uint16LE(4))
+            let size = mediaSize
+            let nx = min(max(Double(rawX) / Double(max(size.width, 1)), 0), 1)
+            let ny = min(max(Double(rawY) / Double(max(size.height, 1)), 0), 1)
+            let point = TouchPoint(id: 0, x: nx, y: ny)
+            if DiagnosticLog.verbose {
+                log(String(format: "触 action=%d (%d,%d)", action, rawX, rawY))
+            }
+            // 实测 NWZ150 的编码（抓日志确认）：
+            //   2 = 按下，3 = 移动（坐标连续变化），1 = 抬起（坐标停在最后位置）。
+            // 一次点击是「2 → 1」，一次滑动是「2 → 3 × N → 1」。
+            // 车机会明确发抬起码，所以不需要超时猜测。
+            switch action {
+            case 2:
+                onTouch?([])                              // 清掉可能残留的手指
+                onTouch?([point])
+                lastTouchPoint = point
+                onTouchEdge?()                            // 按下时刷一帧；移动中不再请求，省带宽
+            case 3:
+                if point != lastTouchPoint {
+                    onTouch?([point])
+                    lastTouchPoint = point
+                }
+            case 1:
+                onTouch?([])                              // 抬起：立即释放
+                lastTouchPoint = nil
+                onTouchEdge?()                            // 抬起时再刷一帧，定格最终画面
+            default:
+                break
+            }
         default:
-            log(String(format: "\(dashboard) 媒体通道 TCP%d 未命名命令 %d（%d 字节）",
-                       Int(port), Int(request.command), request.payload.count))
+            if DiagnosticLog.verbose {
+                let body = DiagnosticLog.text(request.payload).map { "text=\($0)" } ?? DiagnosticLog.hex(request.payload)
+                log(String(format: "\(dashboard) 媒体 TCP%d 命令 %d（%d 字节）%@",
+                           Int(port), Int(request.command), request.payload.count, body))
+            } else {
+                log(String(format: "\(dashboard) 媒体通道 TCP%d 未命名命令 %d（%d 字节）",
+                           Int(port), Int(request.command), request.payload.count))
+            }
         }
     }
 
@@ -646,6 +742,11 @@ final class PxcConnection: @unchecked Sendable {
             throw TailingError.protocolFailure("H.264 Annex B 帧无效或过长")
         }
         var packet = Data()
+        if framesSent == 0 {
+            // 部分仪表（如五羊本田 NWF125）要求第一帧前带 8 字节 0x00 前缀。
+            // 实测：带前缀 128x176 连续 638 帧稳定；不带前缀 320x416 仅 3 帧即断开。
+            packet.append(Data(count: 8))
+        }
         packet.appendLE(UInt32(accessUnit.count))
         packet.append(accessUnit)
         try writeVideo(packet)

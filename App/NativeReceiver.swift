@@ -70,6 +70,8 @@ final class NativeReceiver {
     private let cfmoto5 = CfmotoOutput(name: "cfmoto5")
     private let cfmoto62 = CfmotoOutput(name: "cfmoto62")
     var onCfmotoState: ((String) -> Void)?
+    /// 仪表协商尺寸与本次渲染尺寸不一致：(仪表宽, 仪表高, 渲染宽, 渲染高)。
+    var onCfmotoSizeUpdate: ((Int, Int, Int, Int) -> Void)?
     private let tailing = TailingOutput()
     var onTailingState: ((String) -> Void)?
     private let zxmoto = ZxMotoOutput()
@@ -154,7 +156,7 @@ final class NativeReceiver {
             if let profile = configuration.cfmotoProfile,
                let target = configuration.cfmotoAddress.flatMap({ $0.isEmpty ? nil : $0 })
                    ?? PxcConnection.gateway(for: configuration.address) {
-                let output = profile == .sixInch ? self.cfmoto62 : self.cfmoto5
+                let output = profile == .fiveInch ? self.cfmoto5 : self.cfmoto62
                 let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
                     versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
                     model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
@@ -165,7 +167,11 @@ final class NativeReceiver {
                              requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") },
                              onGiveUp: { [weak self] in
                                  self?.queue.async { [weak self] in self?.fail("春风仪表持续连接失败超过 3 分钟，已停止 CarPlay") }
-                             })
+                             },
+                             onTouch: { [weak self] points in self?.touches(source: "pxc", points) },
+                             onNightMode: { [weak self] night in self?.setNightMode(night) },
+                             onTouchEdge: { [weak self] in self?.requestKeyFrame(reason: "车机触摸") },
+                             onSizeUpdate: { [weak self] dw, dh, rw, rh in self?.onCfmotoSizeUpdate?(dw, dh, rw, rh) })
             }
             if let profile = configuration.motorcycleProfile {
                 let address = configuration.motorcycleAddress ?? ""
@@ -630,7 +636,7 @@ final class NativeReceiver {
                         }
                     }
                     if let cfmoto = configuration.cfmotoProfile {
-                        let output = cfmoto == .sixInch ? self.cfmoto62 : self.cfmoto5
+                        let output = cfmoto == .fiveInch ? self.cfmoto5 : self.cfmoto62
                         output.append(data, codec: codec, keyframe: keyframe)
                     }
                     if configuration.tailingAddress != nil { self.tailing.append(data, codec: codec) }
